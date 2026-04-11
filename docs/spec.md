@@ -1,365 +1,449 @@
-# Felix Backend — Architecture & Design Specification
+# Felix Platform Specification
 
-**Date:** 2026-03-26
-**Status:** Approved
+**Version:** 0.3 (Full Platform Design)
+**Status:** Architecture Approved, Scaffold Phase
+**Last Updated:** April 11, 2026
 
 ---
 
 ## 1. Overview
 
-Felix is an AI-powered personal assistant built around an **autonomous agent** model. It integrates with Claude AI as its reasoning engine and connects to external services (Gmail, Google Calendar, job search) through modular **expert** components. The architecture is designed for two phases:
+Felix is a **voice-first personal assistant platform** that runs on consumer hardware (prototype: Raspberry Pi 5, production: purpose-built device with dedicated NPU compute). The system has two primary layers:
 
-- **Phase 1 (current):** Text-based API backend — the "brain" — with no hardware dependency
-- **Phase 2 (Raspberry Pi):** Voice I/O layer added on top without touching the core
+- **Edge Service (Go)** — Runs on the Felix device. Handles wake word detection, audio capture, WebSocket streaming, and TTS playback.
+- **Platform Backend (Python)** — Runs on the same device (or optionally offloaded). Handles STT, orchestration, Expert instantiation, Lens application, and model inference via the ModelProvider abstraction.
 
-Felix is a **single-user** system. All design decisions — especially around memory and data storage — optimise for depth of personalisation over multi-tenancy.
-
----
-
-## 2. Design Principles
-
-1. **Clean Architecture** — domain logic has zero external dependencies. Infrastructure is always injected, never imported directly by business logic.
-2. **Pipeline abstraction** — input/output is swappable (HTTP now, voice later) without touching the agent.
-3. **Orchestrator + Specialists** — Felix (the orchestrator) has full context and memory; expert modules receive only curated, task-relevant context.
-4. **No framework lock-in** — no LangChain, LangGraph, or agent frameworks. Felix is the framework.
-5. **Test-driven** — tests are written before implementation. Integration tests hit real APIs. No mocks that can diverge from production.
+Both services communicate locally over WebSocket. Cloud is an optional paid tier, never a requirement.
 
 ---
 
-## 3. System Architecture
+## 2. Core Concepts
 
-### 3.1 Layers
+### Expert System
+
+**Experts** are dynamically assembled specialist agents, created on-demand from blueprints. When a user expresses a domain need ("help me with job hunting"), Felix:
+
+1. Matches intent to a blueprint via embedding similarity (no Claude call needed for routing)
+2. Loads the blueprint YAML (declares required context fields, required integrations, system prompt template)
+3. Pulls required user context fields from the user profile
+4. Hydrates the system prompt template with that context
+5. Wires up the required integration clients (Gmail, Indeed, etc.)
+6. Creates a live Expert instance — a personalized agent unique to that user
+
+Two users instantiating the same Job Hunt blueprint get meaningfully different Experts based on their location, profession, experience level, and saved documents.
+
+**Expert lifecycle:**
+- `Instantiate` — "Felix, help me find a job"
+- `Active` — Expert available for voice or app chat
+- `Suspend` — "Pause the job hunt expert" (context preserved, not consuming resources)
+- `Resume` — "Resume the job hunt expert" (context restored from memory)
+- `Kill` — "I don't need this anymore" (context archived or purged)
+
+Multiple Experts can be active simultaneously. Felix routes intents to the appropriate one based on embedding similarity.
+
+**Blueprints** are YAML files that define an Expert. They live in `backend/blueprints/` and are open source. Structure:
+
+```yaml
+metadata:
+  id: job_hunt
+  name: Job Hunt
+  version: 1.0.0
+  description: Helps you find, evaluate, and apply for jobs
+
+required_context:
+  - user.profession
+  - user.location
+  - user.experience_level
+  - documents.resume
+
+required_integrations:
+  - gmail
+  - indeed
+
+system_prompt_template: |
+  You are a job search specialist helping {{user.name}}, a {{user.experience_level}}
+  {{user.profession}} based in {{user.location}}. Your goal is to help them find
+  relevant roles, evaluate fit, track applications, and prepare for interviews.
+  {{#if documents.resume}}
+  Their current resume is available for reference.
+  {{/if}}
+
+tools:
+  - search_jobs
+  - summarize_email_thread
+  - compare_jd_to_resume
+  - track_application
+  - suggest_followup
+
+lifecycle_hooks:
+  on_suspend: save_active_applications
+  on_resume: surface_pending_followups
+  on_kill: archive_application_history
+```
+
+**Expert memory** is persistent but external to the model (models are stateless between calls):
+- **Structured state** — stored in Postgres (applications tracked, follow-up dates, company preferences)
+- **Semantic memory** — conversation summaries embedded and stored in pgvector, retrieved via similarity search on resume
+- Lifecycle hooks manage this: `on_suspend` saves state, `on_resume` retrieves and injects into the context window
+
+**Proactive suggestions** — Felix monitors conversation patterns via embedding similarity. When recent conversation consistently matches an uninstantiated blueprint, Felix surfaces: *"It sounds like you've been job hunting. Want me to set up a Job Hunt Expert?"*
+
+### Lenses
+
+**Lenses** are always-on personal filters that shape how Felix interacts with the user — not activated on demand, they run on every response. Examples:
+- **ADHD Lens** — "Present information in short bullets. Maximum 3 priorities. Never use long paragraphs."
+- **Humanizer Lens** — "Avoid corporate jargon. Use conversational, natural language."
+
+Lenses are implemented as **prompt injection**: a `LensManager` assembles the instructions of all active Lenses and prepends them to every system prompt before inference. No separate processing step, no post-processing pipeline — just a richer system prompt.
+
+```python
+# Every inference call:
+system_prompt = lens_manager.inject(base_system_prompt, active_lenses)
+response = model.complete(messages, system_prompt)
+```
+
+### User Context
+
+Felix maintains a structured user profile:
+- **Explicit fields** — filled during onboarding or via the companion app (name, profession, location, experience level)
+- **Inferred fields** — Felix proposes additions from conversation ("You mentioned you're targeting senior roles in Austin"). User confirms or rejects. Only confirmed additions are persisted.
+
+Stored in Postgres as `UserProfile`. Documents (resume, references, etc.) come separately through the ingestion pipeline and are stored in pgvector with metadata linking to Expert owners.
+
+---
+
+## 3. Request Flow
 
 ```
-┌─────────────────────────────────────────────┐
-│                  API Layer                  │  FastAPI app, routes, DI wiring
-├─────────────────────────────────────────────┤
-│              Application Layer              │  FelixOrchestrator, ExpertRegistry, AgentSession
-├─────────────────────────────────────────────┤
-│               Domain Layer                  │  Models, Ports (interfaces), Errors — no I/O
-├─────────────────────────────────────────────┤
-│            Infrastructure Layer             │  Claude, Postgres, Google APIs, Indeed, Pipelines
-└─────────────────────────────────────────────┘
+User speaks to Felix device
+  ↓
+Wake word detected (Porcupine on-device)
+  ↓
+Audio captured and streamed via WebSocket to Python backend
+  ↓
+STT (Whisper) transcribes audio → text
+  ↓
+Embedding similarity routes text to active Expert (or Felix directly)
+  ↓
+LensManager assembles active Lens instructions
+  ↓
+Expert receives:
+  - User message
+  - System prompt (with Lens instructions + user context hydrated)
+  - Conversation history retrieved from pgvector
+  - Structured state retrieved from Postgres
+  ↓
+Expert runs inference (Gemma 4 or configured model via ModelProvider)
+  ↓
+Expert generates response
+  ↓
+Lifecycle hooks run (if on_suspend/on_resume triggered):
+  - Save structured state to Postgres
+  - Embed conversation summary to pgvector
+  ↓
+TTS generates audio from response text
+  ↓
+Audio streamed back to device via WebSocket
+  ↓
+Device plays audio
+  ↓
+Any side effects emitted as structured actions in WebSocket response:
+  - expert_instantiated, expert_suspended, expert_killed
+  - email_drafted, calendar_event_created
+  - document_ingested, memory_updated
 ```
 
-The **domain layer** defines interfaces (`ports.py`) that every infrastructure class must implement. The application layer imports only from domain. Infrastructure is wired together exclusively in `api/dependencies.py`.
+---
 
-### 3.2 Project Structure
+## 4. Compute Tiers
+
+Felix supports three compute tiers. The tier is determined by user configuration and task complexity:
+
+| Tier | Provider | Where | Model | Use Case |
+|------|----------|-------|-------|----------|
+| 1 — On-device | `OllamaLocalProvider` | Felix device | Gemma 4 E2B Q4_0 (~3.2GB RAM, prototype) | All processing stays on device, fully private |
+| 2 — Local network offload | `OllamaNetworkProvider` | Home server / PC on local network | Larger Gemma 4 | Privacy maintained, higher capability |
+| 3 — Felix Cloud | `FelixCloudProvider` | Felix-hosted servers | High-quality model | Paid subscription, managed service |
+
+**Developer option** — `AnthropicProvider` — routes requests directly to Anthropic API. Used for development and power users who want maximum capability.
+
+The `ModelProvider` abstraction allows seamless switching between tiers without changing application code.
+
+---
+
+## 5. Compute Stack
+
+| Layer | Technology | Justification |
+|-------|-----------|---------------|
+| Language | Python 3.12 | Anthropic SDK, Whisper, document parsing all mature in Python ecosystem |
+| API Framework | FastAPI + WebSocket | Async-first, auto-OpenAPI docs, native WebSocket support, low-latency voice pipeline |
+| Edge Service | Go | Single compiled binary, goroutine concurrency ideal for Pi, minimal overhead on constrained hardware |
+| Database | PostgreSQL + pgvector | Relational state + vector search in one engine, no separate vector DB for prototype |
+| Cache/Queue | Redis | Ephemeral session state, RQ for background tasks (ingestion, lifecycle events) |
+| Observability | OpenTelemetry | Structured tracing from day one, provider-agnostic log sink |
+| Model Inference | Via ModelProvider abstraction | Ollama for local (Tier 1/2), Anthropic API for dev, Felix Cloud for Tier 3 |
+| STT | Whisper (OpenAI) | High accuracy, runs locally, no external dependency if offline after initial setup |
+| TTS | Coqui (local) or Polly (cloud) | Coqui for Tier 1/2, AWS Polly for Tier 3 |
+
+---
+
+## 6. Directory Structure
 
 ```
-felix-backend/
-├── felix/
-│   ├── domain/
-│   │   ├── models.py        # Message, Response, Memory, Conversation, ToolDefinition, ExpertContext
-│   │   ├── ports.py         # Protocols: MemoryStore, ExpertModule, InputPipeline, OutputPipeline, LLMClient
-│   │   └── errors.py        # FelixError, UnknownToolError, ExpertExecutionError, MemoryError
-│   ├── application/
-│   │   ├── agent.py         # FelixOrchestrator — the core agent loop
-│   │   ├── registry.py      # ExpertRegistry — tool catalog + dispatch
-│   │   └── session.py       # AgentSession — conversation state for one interaction
-│   ├── infrastructure/
-│   │   ├── claude.py        # ClaudeClient (Anthropic SDK wrapper)
-│   │   ├── memory.py        # PostgresMemoryStore (SQLAlchemy)
-│   │   ├── experts/
-│   │   │   ├── gmail.py         # GmailExpert (google-api-python-client)
-│   │   │   ├── calendar.py      # CalendarExpert (google-api-python-client)
-│   │   │   └── job_search.py    # JobSearchExpert (httpx + Indeed API)
-│   │   └── pipelines/
-│   │       └── http.py      # HttpInputPipeline, HttpOutputPipeline
-│   └── api/
-│       ├── app.py           # FastAPI application factory
-│       ├── routes.py        # Route handlers
-│       └── dependencies.py  # Dependency injection wiring (single source of truth)
+felix/
+├── backend/                        # Python platform runtime
+│   ├── api/
+│   │   ├── gateway.py              # FastAPI app + WebSocket handler
+│   │   └── auth.py                 # JWT auth for device sessions
+│   ├── orchestrator/
+│   │   ├── felix.py                # Core orchestrator + daily briefing
+│   │   └── router.py               # Embedding-based Expert routing
+│   ├── experts/
+│   │   ├── base.py                 # Abstract Expert class
+│   │   ├── registry.py             # Load + validate blueprints
+│   │   ├── instantiator.py         # Blueprint + user context → Expert instance
+│   │   └── lifecycle.py            # Suspend / resume / kill + memory hooks
+│   ├── lenses/
+│   │   ├── base.py                 # Abstract Lens class
+│   │   ├── manager.py              # Assembles + injects active Lens instructions
+│   │   ├── adhd.py
+│   │   └── humanizer.py
+│   ├── blueprints/                 # Official blueprint YAML files (open source)
+│   │   ├── job_hunt.yaml
+│   │   ├── fitness.yaml
+│   │   └── nutrition.yaml
+│   ├── ingestion/
+│   │   ├── watcher.py              # Watchdog — monitors ~/felix/inbox/
+│   │   ├── extractor.py            # PDF, docx, txt → plain text
+│   │   ├── chunker.py
+│   │   ├── embedder.py
+│   │   └── vector_store.py         # pgvector read/write
+│   ├── integrations/               # Tool implementations (wired by instantiator)
+│   │   ├── gmail.py
+│   │   ├── gcal.py
+│   │   └── indeed.py
+│   ├── providers/
+│   │   ├── model/
+│   │   │   ├── base.py             # ModelProvider interface
+│   │   │   ├── ollama_local.py     # Tier 1 — on-device
+│   │   │   ├── ollama_network.py   # Tier 2 — local network
+│   │   │   ├── felix_cloud.py      # Tier 3 — cloud
+│   │   │   └── anthropic.py        # Dev / power user
+│   │   ├── stt/
+│   │   │   ├── base.py
+│   │   │   └── whisper.py
+│   │   ├── tts/
+│   │   │   ├── base.py
+│   │   │   ├── coqui.py
+│   │   │   └── polly.py
+│   │   ├── storage/
+│   │   ├── queue/
+│   │   └── secrets/
+│   ├── memory/
+│   │   ├── user_profile.py         # Structured user context
+│   │   └── expert_memory.py        # Semantic memory retrieval from pgvector
+│   ├── data/
+│   │   ├── db.py
+│   │   └── models.py               # SQLAlchemy models
+│   ├── observability/
+│   │   ├── tracing.py
+│   │   └── logging.py
+│   └── config.py
+├── edge/                           # Go edge service
+│   ├── main.go
+│   ├── wake/                       # Porcupine wake word detection
+│   ├── audio/                      # Mic capture + WebSocket streaming
+│   └── playback/                   # TTS audio output
+├── docs/
+│   ├── context.md                  # Product vision
+│   └── spec.md                     # This file
 ├── tests/
 │   ├── unit/
-│   │   ├── domain/          # Model validation, schema correctness
-│   │   └── application/     # Orchestrator logic with in-memory stubs
 │   └── integration/
-│       ├── experts/         # Each expert against real APIs (test credentials)
-│       └── api/             # Full end-to-end HTTP tests
-├── alembic/                 # Database migrations
-├── docs/
-│   └── spec.md              # This document
-├── pyproject.toml           # Dependencies, ruff, mypy (strict), pytest config
-├── docker-compose.yml       # Postgres + Redis for local dev and CI
-└── .env.example             # All required environment variables
+├── pyproject.toml
+├── docker-compose.yml              # Postgres + Redis (dev)
+├── Dockerfile
+├── CLAUDE.md
+└── README.md
 ```
 
 ---
 
-## 4. Core Agent Loop
+## 7. Data Model
 
-**File:** `felix/application/agent.py`
-
-The `FelixOrchestrator` executes the following sequence for every request:
-
-```
-1. Receive Message { text, user_id, session_id }
-2. Load context:
-   a. Recent conversation history (last N turns from Postgres)
-   b. Relevant memories (full-text search over semantic memory store)
-3. Build Claude request:
-   a. System prompt: Felix personality + memory context
-   b. Tool list: all registered expert tools (unified catalog from ExpertRegistry)
-   c. Message history + current user message
-4. Call LLMClient.complete() → Claude response
-5. If response contains tool_use blocks:
-   a. ExpertRegistry.execute(tool_name, args, context) for each
-   b. Append tool results to conversation
-   c. Go to step 4 (agentic loop until stop_reason = "end_turn")
-6. Extract memories from the completed conversation (lightweight Claude call)
-7. Persist: new memories, updated conversation history
-8. Return Response { text, session_id }
-```
-
-**Key constraint:** The orchestrator never knows which expert handled a tool call. It dispatches by tool name; the registry handles routing. Adding a new expert never requires touching the orchestrator.
-
----
-
-## 5. Expert Module Interface
-
-**File:** `felix/domain/ports.py`
-
-```python
-class ExpertModule(Protocol):
-    @property
-    def name(self) -> str: ...
-
-    @property
-    def description(self) -> str: ...
-
-    def get_tools(self) -> list[ToolDefinition]:
-        """Returns Claude-compatible tool schemas."""
-        ...
-
-    async def execute(
-        self, tool_name: str, args: dict[str, Any], context: ExpertContext
-    ) -> ToolResult:
-        """Execute a tool. Raises UnknownToolError if tool_name not owned by this expert."""
-        ...
-```
-
-**`ExpertContext`** contains only what the expert needs:
-- `relevant_memories: list[Memory]` — curated by the orchestrator
-- `conversation_summary: str` — what has happened so far this session
-
-Experts never access the full memory store or conversation history directly. They are stateless and receive only curated context per call.
-
-### 5.1 Expert Implementations
-
-All experts use **direct Python SDK/API calls** — no CLI wrappers, no MCP servers. The SDK client is constructor-injected, enabling clean test substitution without mocks that can diverge from production behaviour.
-
-| Expert | SDK / Client | Key Tools |
-|--------|-------------|-----------|
-| `GmailExpert` | `google-api-python-client` | `search_emails`, `read_email`, `send_draft` |
-| `CalendarExpert` | `google-api-python-client` | `list_events`, `create_event`, `find_free_time` |
-| `JobSearchExpert` | `httpx` + Indeed API | `search_jobs`, `get_job_details` |
-
-Google OAuth2 tokens are stored in Postgres and refreshed automatically. No credentials live in environment variables at runtime — only the client ID/secret needed for the initial OAuth flow.
-
----
-
-## 6. Memory Model
-
-**File:** `felix/infrastructure/memory.py`
-
-### 6.1 Database Schema
-
+### UserProfile (Postgres)
 ```sql
--- One row per logical conversation (session)
-conversations (
-  id          UUID PRIMARY KEY,
-  session_id  TEXT UNIQUE NOT NULL,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+users (
+  id UUID PRIMARY KEY,
+  name TEXT,
+  profession TEXT,
+  location TEXT,
+  experience_level TEXT,
+  active_experts JSON,      -- list of Expert instance IDs
+  active_lenses JSON,       -- list of Lens names
+  created_at TIMESTAMP,
+  updated_at TIMESTAMP
 )
-
--- Every message exchanged, including tool calls and results
-messages (
-  id               UUID PRIMARY KEY,
-  conversation_id  UUID REFERENCES conversations(id),
-  role             TEXT NOT NULL,  -- 'user' | 'assistant' | 'tool'
-  content          JSONB NOT NULL,
-  created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-
--- Long-term semantic facts Felix has learned about the user
-memories (
-  id                      UUID PRIMARY KEY,
-  content                 TEXT NOT NULL,
-  tags                    TEXT[] NOT NULL DEFAULT '{}',
-  source_conversation_id  UUID REFERENCES conversations(id),
-  search_vector           TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', content)) STORED,
-  created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-
-CREATE INDEX memories_search_idx ON memories USING GIN(search_vector);
 ```
 
-### 6.2 Memory Extraction
-
-After each interaction, Felix makes a focused Claude call:
-
-> *"Given this conversation, extract any facts about the user, their preferences, or their situation that are worth remembering long-term. Return only new or updated facts as a JSON list. If nothing is worth remembering, return an empty list."*
-
-Results are upserted into the `memories` table. This keeps the memory store intentionally curated rather than a raw transcript dump.
-
-### 6.3 Memory Retrieval
-
-Before each request, the orchestrator queries for relevant memories using Postgres full-text search:
-
+### Expert Instance (Postgres)
 ```sql
-SELECT content, tags FROM memories
-WHERE search_vector @@ plainto_tsquery('english', :query)
-ORDER BY ts_rank(search_vector, plainto_tsquery('english', :query)) DESC
-LIMIT 10;
+expert_instances (
+  id UUID PRIMARY KEY,
+  user_id UUID REFERENCES users,
+  blueprint_id TEXT,        -- job_hunt, fitness, etc.
+  status TEXT,              -- active, suspended, killed
+  instantiated_at TIMESTAMP,
+  last_interaction TIMESTAMP,
+  metadata JSON             -- blueprint-specific state
+)
 ```
 
-Full-text search is sufficient for a single-user system with hundreds to low thousands of memories. pgvector/embeddings can be layered in later without schema changes.
+### Conversation History (pgvector)
+```sql
+expert_memories (
+  id UUID PRIMARY KEY,
+  expert_instance_id UUID REFERENCES expert_instances,
+  summary TEXT,             -- conversation summary
+  embedding vector(1536),   -- embedded summary
+  created_at TIMESTAMP
+)
+```
+
+### Documents (pgvector)
+```sql
+documents (
+  id UUID PRIMARY KEY,
+  user_id UUID REFERENCES users,
+  expert_owner TEXT,        -- job_hunt, fitness, etc. or NULL
+  filename TEXT,
+  content TEXT,
+  embedding vector(1536),   -- for RAG retrieval
+  chunk_index INT,
+  ingested_at TIMESTAMP
+)
+```
 
 ---
 
-## 7. API & Pipeline Abstraction
+## 8. WebSocket Protocol
 
-### 7.1 Pipeline Interfaces
+**Client → Server (audio in, metadata):**
+```json
+{
+  "session_id": "user_abc123",
+  "audio_chunk": "<base64 binary>",
+  "is_final": false,
+  "timestamp": 1711234567
+}
+```
 
-**File:** `felix/domain/ports.py`
+**Server → Client (text + audio out + actions):**
+```json
+{
+  "response_text": "You have 3 unread emails and a meeting at 2pm...",
+  "audio_stream": "<base64 TTS audio>",
+  "expert_activated": "job_hunt",
+  "compute_tier_used": 1,
+  "actions": [
+    {"type": "email_flagged", "id": "msg_xyz"},
+    {"type": "expert_instantiated", "blueprint": "job_hunt"},
+    {"type": "document_ingested", "filename": "resume_v2.pdf", "expert": "job_hunt"},
+    {"type": "memory_updated", "expert": "job_hunt", "key": "applications_tracked"}
+  ]
+}
+```
 
+---
+
+## 9. Provider Abstraction Interfaces
+
+All infrastructure dependencies are abstracted. This is what makes Felix deployment-agnostic.
+
+**ModelProvider**
 ```python
-class InputPipeline(Protocol):
-    async def receive(self) -> Message: ...
+class ModelProvider(ABC):
+    tier: ComputeTier
 
-class OutputPipeline(Protocol):
-    async def send(self, response: Response) -> None: ...
+    async def complete(self, messages: list[Message], system: str) -> str:
+        """Run inference."""
+
+    async def embed(self, text: str) -> list[float]:
+        """Generate embedding for semantic search."""
+
+    async def health_check(self) -> bool:
+        """Is the provider healthy?"""
 ```
 
-### 7.2 Phase 1 — HTTP Pipeline
+**STTProvider**
+```python
+class STTProvider(ABC):
+    async def transcribe(self, audio_bytes: bytes) -> str:
+        """Audio → text."""
 
-**File:** `felix/infrastructure/pipelines/http.py`
-
-```
-POST   /api/v1/chat              Send a message to Felix
-GET    /api/v1/health            Liveness check
-GET    /api/v1/memories          List stored memories (debugging/introspection)
-DELETE /api/v1/memories/{id}     Remove a specific memory
+    async def health_check(self) -> bool: ...
 ```
 
-Request/response are plain JSON. Session continuity is maintained via `session_id` in the request body.
+**TTSProvider**
+```python
+class TTSProvider(ABC):
+    async def synthesize(self, text: str) -> bytes:
+        """Text → audio."""
 
-### 7.3 Phase 2 — Voice Pipeline (Raspberry Pi)
+    async def health_check(self) -> bool: ...
+```
 
-When the Pi is available, the voice layer plugs in as two new implementations of the pipeline interfaces:
-
-- **`VoiceInputPipeline`**: WebSocket stream from `felix-pi` (Go edge service) → receives audio chunks → STT → emits `Message`
-- **`VoiceOutputPipeline`**: receives `Response` → TTS (Coqui for self-hosted, AWS Polly for cloud) → streams audio back to Pi
-
-The Go `felix-pi` service handles hardware: microphone capture, Porcupine wake-word detection, speaker output. It communicates with the Python backend exclusively via WebSocket.
-
-**The `FelixOrchestrator` does not change between Phase 1 and Phase 2.**
+All other providers (StorageProvider, QueueProvider, SecretsProvider) follow the same pattern. This allows seamless swapping between local, network, and cloud implementations without touching business logic.
 
 ---
 
-## 8. Infrastructure & Configuration
+## 10. Demo Scope (Anthropic Demo)
 
-### 8.1 Services
+**What we build for the demo:**
 
-| Service | Purpose | Local Config |
-|---------|---------|-------------|
-| PostgreSQL | Conversation history, memories, OAuth tokens | `postgresql://felix:felix@localhost:5432/felix` |
-| Redis | Session caching, future task queue | `redis://localhost:6379` |
+| Component | Status |
+|-----------|--------|
+| Backend API | FastAPI running, WebSocket handler working |
+| Orchestrator | Routes text to Experts or Felix directly |
+| Expert system | Blueprints load, instantiate with user context, suspend/resume/kill |
+| Expert memory | pgvector retrieval on resume, structured state in Postgres |
+| Routing | Embedding similarity, no Claude call needed |
+| Lenses | LensManager injects into every prompt |
+| User context | Profile in Postgres, explicit + inferred fields |
+| Proactive suggestions | Background job surfaces recommendations |
+| Document ingestion | Drop folder watcher, embedding → pgvector |
+| 2–3 official blueprints | Job Hunt (required), Fitness or Nutrition (optional) |
+| Integrations | Gmail, Google Calendar, Indeed |
+| ModelProvider | Anthropic for dev, OllamaLocalProvider wired + tested |
+| Edge service (Go) | Wake word → capture → WebSocket → TTS playback |
 
-### 8.2 Deployment Tiers
-
-Controlled by `FELIX_DEPLOYMENT_TIER` env var:
-
-| Tier | TTS | Voice | Use Case |
-|------|-----|-------|---------|
-| `self_hosted` | Coqui (local) | Porcupine + local STT | Pi with no cloud dependency |
-| `hybrid` | Either | Pi for I/O, cloud backend | Pi + home server |
-| `cloud` | AWS Polly | WebSocket to Pi | Full cloud backend |
-
-Phase 1 (this spec) is tier-agnostic — no TTS or voice yet.
-
-### 8.3 Dependency Management
-
-`pyproject.toml` with `uv` for fast, reproducible installs.
-
-Core dependencies:
-- `fastapi`, `uvicorn` — API server
-- `anthropic` — Claude SDK
-- `sqlalchemy`, `alembic` — ORM and migrations
-- `google-api-python-client`, `google-auth-oauthlib` — Google integrations
-- `httpx` — async HTTP client (Indeed and other REST APIs)
-- `redis` — cache and session store
-- `pydantic-settings` — typed configuration from environment
-
-Dev dependencies:
-- `pytest`, `pytest-asyncio`, `pytest-cov`
-- `ruff`, `mypy` (strict mode)
-- `pre-commit`
+**Out of scope:**
+- Felix Cloud (Tier 3) infrastructure
+- Companion app (iOS/Android/macOS/Windows)
+- Multi-user / multi-device support
+- Community blueprint import
+- Production hardware spec
 
 ---
 
-## 9. Testing Strategy
+## 11. Design Principles
 
-### 9.1 Philosophy
-
-- Tests written **before** implementation (TDD)
-- Integration tests hit **real APIs** with dedicated test credentials — no mocks that can diverge from production behaviour
-- Fast local iteration: `pytest -m unit` runs in seconds; full suite in CI: `pytest -m "unit or integration"`
-
-### 9.2 Test Layers
-
-**Unit tests** (`tests/unit/`) — zero I/O, fast:
-- `domain/` — model validation, error types, `ToolDefinition` schema correctness
-- `application/` — full orchestrator agentic loop exercised with:
-  - `StubLLMClient` — returns scripted response sequences (tool call → tool result → final text)
-  - `InMemoryMemoryStore` — plain dict implementation
-  - `StubExpert` — echoes args as result
-
-**Integration tests** (`tests/integration/`) — real network, real database:
-- `experts/` — each expert tested against live APIs (Gmail, Calendar, Indeed) using dedicated test credentials
-- `api/` — full stack: HTTP request → orchestrator → experts → response, with real Postgres + Redis via Docker Compose
-
-### 9.3 Coverage Targets
-
-| Layer | Target |
-|-------|--------|
-| `domain/` | 100% |
-| `application/` | 95%+ |
-| `infrastructure/` | 80%+ (happy path + key error paths per expert) |
-
-### 9.4 CI Enforcement
-
-- `ruff check` — linting
-- `mypy --strict` — type checking (zero errors required)
-- `pytest --cov --cov-fail-under=90` — coverage gate
-- All enforced via pre-commit hooks and GitHub Actions
+- **Privacy-first** — On-device is the default. Cloud is opt-in. No personal data in logs.
+- **Stateless inference** — Models are stateless between calls. Memory is external (Postgres + pgvector). Lifecycle hooks manage persistence.
+- **Provider abstraction** — No vendor lock-in. Every external dependency is abstracted.
+- **Composable Experts** — Blueprints are YAML declarations. Integration code is shared. Users get personalized Experts by hydrating blueprints with their context.
+- **Always-on Lenses** — Personality and cognitive preferences are injected, not bolted on.
+- **Extensible** — Add new blueprints and integrations without touching the core orchestrator.
 
 ---
 
-## 10. Implementation Phases
+## 12. Next Steps
 
-| Phase | Description | Commit message |
-|-------|-------------|----------------|
-| 0 | Repo bootstrap: spec, pyproject.toml, docker-compose, pre-commit | `chore: bootstrap repo` |
-| 1 | Domain layer: models, ports, errors | `feat: domain layer` |
-| 2 | Application layer: orchestrator, registry, session | `feat: application layer` |
-| 3 | Infrastructure: Postgres memory store + migrations | `feat: postgres memory store` |
-| 4 | Infrastructure: Claude client | `feat: claude client` |
-| 5 | Infrastructure: Gmail, Calendar, JobSearch experts | `feat: expert modules` |
-| 6 | API layer: FastAPI app + HTTP pipeline + DI wiring | `feat: api layer` |
-| 7 | Hardening: types, coverage gate, README, local dev docs | `chore: hardening` |
-
----
-
-## 11. Out of Scope for Phase 1
-
-The following will each get their own specs:
-
-- Voice pipeline (Porcupine, STT, TTS, WebSocket) — pending Raspberry Pi hardware
-- Proactive/scheduled agent actions (cron, Redis task queue)
-- Notion expert module
-- Web UI or mobile client
-- Multi-user support
-- pgvector/semantic similarity search for memory retrieval
+1. **Phase 0 (current)** — Complete scaffold: pyproject.toml, docker-compose.yml, backend/ + edge/ directory structure, pre-commit hooks.
+2. **Phase 1** — Domain layer (models, interfaces) and data layer (Postgres + pgvector setup).
+3. **Phase 2** — Application layer (orchestrator, Expert instantiation, routing, lifecycle).
+4. **Phase 3** — API layer (FastAPI gateway, WebSocket handler).
+5. **Phase 4** — Integration layer (Gmail, Calendar, Indeed clients).
+6. **Phase 5** — Lenses system and memory retrieval.
+7. **Phase 6** — Edge service (Go) and WebSocket protocol implementation.
+8. **Phase 7** — Testing, hardening, documentation.

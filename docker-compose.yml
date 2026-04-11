@@ -1,0 +1,44 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: felix-postgres
+    environment:
+      POSTGRES_DB: felix
+      POSTGRES_USER: felix
+      POSTGRES_PASSWORD: felix
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U felix"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - felix
+
+  redis:
+    image: redis:7-alpine
+    container_name: felix-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - felix
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  felix:
+    driver: bridge

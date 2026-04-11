@@ -1,0 +1,168 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "felix"
+version = "0.3.0"
+description = "Voice-first personal assistant platform"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [
+    {name = "Felix Team", email = "team@felixai.dev"}
+]
+license = {text = "MIT"}
+
+dependencies = [
+    # API & WebSocket
+    "fastapi==0.109.0",
+    "uvicorn[standard]==0.27.0",
+    "websockets==12.0",
+    "pydantic==2.6.1",
+    "pydantic-settings==2.1.0",
+
+    # AI & LLMs
+    "anthropic==0.21.3",
+    "openai==1.9.0",  # for Whisper API
+    "ollama==0.1.13",  # Ollama Python client
+
+    # Database & ORM
+    "sqlalchemy[asyncio]==2.0.25",
+    "asyncpg==0.29.0",
+    "alembic==1.13.1",
+    "psycopg2-binary==2.9.9",
+
+    # Vector search
+    "pgvector==0.2.4",
+    "numpy==1.24.3",
+
+    # Cache & Queue
+    "redis==5.0.1",
+    "rq==1.15.1",
+
+    # Google integrations
+    "google-auth-oauthlib==1.2.0",
+    "google-api-python-client==2.107.0",
+    "google-auth-httplib2==0.2.0",
+
+    # Document processing
+    "PyMuPDF==1.24.1",
+    "python-docx==0.8.11",
+    "pyyaml==6.0.1",
+
+    # Text processing
+    "langchain-text-splitters==0.0.1",
+    "tiktoken==0.5.2",
+
+    # HTTP client
+    "httpx==0.25.2",
+    "aiohttp==3.9.1",
+
+    # File watching
+    "watchdog==3.0.0",
+
+    # Observability
+    "opentelemetry-api==1.21.0",
+    "opentelemetry-sdk==1.21.0",
+    "opentelemetry-instrumentation==0.42b0",
+    "opentelemetry-instrumentation-fastapi==0.42b0",
+    "opentelemetry-instrumentation-sqlalchemy==0.42b0",
+
+    # Utilities
+    "python-dotenv==1.0.0",
+    "pydantic-extra-types==2.4.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    # Testing
+    "pytest==7.4.4",
+    "pytest-asyncio==0.23.2",
+    "pytest-cov==4.1.0",
+    "pytest-mock==3.12.0",
+
+    # Code quality
+    "ruff==0.1.11",
+    "mypy==1.8.0",
+    "types-PyYAML==6.0.12.12",
+    "types-redis==4.6.0.11",
+
+    # Pre-commit & git hooks
+    "pre-commit==3.6.0",
+
+    # Documentation
+    "mkdocs==1.5.3",
+    "mkdocs-material==9.5.3",
+]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+addopts = "-v --strict-markers"
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "unit: fast tests with no I/O",
+    "integration: tests that hit real APIs or database",
+]
+asyncio_mode = "auto"
+
+[tool.coverage.run]
+source = ["backend"]
+omit = [
+    "*/tests/*",
+    "*/__init__.py",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_calls = true
+
+[[tool.mypy.overrides]]
+module = [
+    "anthropic.*",
+    "google_auth_oauthlib.*",
+    "watchdog.*",
+    "ollama.*",
+]
+ignore_missing_imports = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle
+    "F",      # Pyflakes
+    "W",      # pycodestyle warnings
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "UP",     # pyupgrade
+    "ARG",    # flake8-unused-arguments
+    "SIM",    # flake8-simplify
+    "RUF",    # Ruff-specific rules
+]
+ignore = [
+    "E501",   # line too long (handled by formatter)
+    "ARG001", # unused function argument (often in protocol methods)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["backend"]
